@@ -20,7 +20,7 @@ from .crosscheck import decimal_number, hausdorff_distance, parse_roots, point_d
 from .paths import PYTHON, RUNS, SCRIPTS, WOLFRAM
 
 # Forwarded to the continuation driver exactly as RunSingle.wl does for the forward leg.
-SETTINGS = ('TRACKING_TOLERANCE', 'INFINITE_TOLERANCE', 'DEFAULT_PRECISION', 'MAX_PRECISION',
+SETTINGS = ('TRACKING_TOLERANCE', 'INFINITE_TOLERANCE', 'DEFAULT_PRECISION', 'MAX_PRECISION', 'MAX_PRECISION_DECREASES',
             'MAX_NUM_STEPS', 'INITIAL_STEP_SIZE', 'MAX_STEP_SIZE', 'MAX_NEWTON_ITERATIONS', 'PREDICTOR')
 
 

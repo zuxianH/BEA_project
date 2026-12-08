@@ -97,6 +97,49 @@ non-finite values and imaginary parts larger than
 `tracking_tolerance * max(1, abs(real_part))`. Tracker failures do not publish a
 new solution CSV. Output CSVs are published by an atomic rename.
 
+`BERTINI_DEFAULT_PRECISION` sets the starting precision; AMP can subsequently
+lower it. Set `BERTINI_MAX_PRECISION_DECREASES=0` to prevent decreases while
+allowing precision increases. For example, use this with
+`BERTINI_DEFAULT_PRECISION=200` and `BERTINI_WORKING_PRECISION=200` to retain
+at least the 200-digit starting precision. The Python tracker exposes the same
+control as `--max-precision-decreases 0`. Leaving the setting unset preserves
+the existing adaptive behavior. `BERTINI_TIMEOUT` controls the wall-time limit
+for each continuation subprocess (default 900 seconds); a longer allowance
+can accommodate retained precision without relaxing the tracking tolerance.
+
+`BERTINI_PATH_POWER` controls how the normalized Bertini parameter is mapped to
+lambda. The default `1` gives a linear path. For tracking from `6000` to `0`,
+power `3` gives `lambda = 6000 * t^3`. With a step cap of `1/200`, the final
+step spans at most `0.00075` in lambda. Reverse tracking concentrates steps
+near the same endpoint. The Python option is `--path-power`.
+
+For example, run a batch with the cubic schedule and compare the resulting
+roots with the flip checker:
+
+```bash
+BERTINI_PATH_POWER=3 BERTINI_INITIAL_LAMBDA=6000 \
+BERTINI_WORKING_PRECISION=200 BERTINI_DEFAULT_PRECISION=200 \
+BERTINI_MAX_PRECISION_DECREASES=0 BERTINI_TRACKING_TOLERANCE=1e-18 \
+BERTINI_INITIAL_STEP_SIZE=1/200 BERTINI_MAX_STEP_SIZE=1/200 \
+BERTINI_RESULT_SYT_DIR=workspace/results/cubic \
+BERTINI_BATCH_STAGE_DIR=workspace/runs/cubic-snapshots \
+bash scripts/submit_run_single_jobs.sh --yd '{4,2,1}' --retry-failed
+
+.venv/bin/python -m bae_bertini.flip_checks \
+  'workspace/results/cubic/all_SYT_{4,2,1}.csv' --tolerance 1e-10
+```
+
+`BERTINI_EXCLUDED_MARKED_POINTS` accepts a Mathematica list of coordinate pairs,
+for example `'{{4,1}}'`. `BERTINI_MARKED_POINT_EXCLUSION_MIN_BOXES` sets the first
+diagram size where exclusions apply (default 18). An excluded random choice is
+replaced by the first remaining minimal admissible marked point, preserving the
+random sequence used by later stages. A nonempty exclusion list opts into this
+random minimal-point selector; leaving it unset or empty uses the default
+Durfee diagonal selector. This changes the algebraic coordinates used to construct
+the system; precision, lambda, tracking tolerance and step size are independent.
+Excluding every minimal admissible point fails explicitly. `BERTINI_TIMEOUT`
+limits the continuation subprocess, not Mathematica's symbolic construction.
+
 Batch jobs save individual snapshots immediately. The launcher consolidates them
 after 100 completion waits or 60 seconds at a completion, and always at the end.
 Set `RESULT_MERGE_EVERY` or `RESULT_MERGE_INTERVAL` to change these defaults;
@@ -104,6 +147,8 @@ Set `RESULT_MERGE_EVERY` or `RESULT_MERGE_INTERVAL` to change these defaults;
 Pending snapshots remain available for resuming an interrupted batch.
 `bae_bertini.results` uses a POSIX file lock that releases when the merger exits.
 Its `.flock` file is intentionally retained and should not be deleted during runs.
+Set `BERTINI_BATCH_STAGE_DIR` to isolate worker snapshots when a separate
+batch for the same shape writes to a different aggregate.
 
 The Bertini path skips exported symbolic Jacobians, duplicate Q-system setup,
 muted diagnostic calculations, and polling after the subprocess has exited.
@@ -280,8 +325,17 @@ bash scripts/submit_run_single_jobs.sh --yd '{5,4,3,2,1}_1' -n 9 -j 100
 ```
 
 The launcher skips previously successful and failed tableaux by default. Use
-`--rerun-existing` to run them again. Use `--cleanup-runs` to remove successful
+`--retry-failed` to retry failures or `--rerun-existing` to run them all again.
+Use `--output FILE` to choose the aggregate CSV path. Use `--cleanup-runs` to remove successful
 `workspace/runs/syt-*` work directories after their final CSV has been saved.
+
+To keep intermediate exchange files off project storage, set
+`BERTINI_WORK_ROOT` to a temporary directory. Each worker creates a unique
+`syt-*` directory below it; an explicit `BERTINI_WORK_DIR` still takes precedence.
+Combine this with `--cleanup-runs` and `--no-logs` to remove completed run
+directories (including ordinary solver failures) and suppress per-SYT logs.
+Final result snapshots still go to persistent staging and are removed only
+after merging, so completed results survive job interruption.
 
 It creates these index files in the selected result directory:
 
@@ -297,19 +351,23 @@ Locks created on another host are reclaimed after six hours by default; set
 
 ## Runtime Settings
 
-`wolfram/RunSingle.wl` reads these environment variables:
+These are the settings for direct runs through `wolfram/RunSingle.wl`. The
+batch launcher supplies its own defaults, shown by `--help`.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `BERTINI_INITIAL_LAMBDA` | Starting `lambda0` value | `70` |
 | `BERTINI_TARGET_LAMBDA` | Target `lambda0` value | `0` |
-| `BERTINI_WORKING_PRECISION` | Mathematica working precision for generated data | `40` |
+| `BERTINI_WORKING_PRECISION` | Mathematica working precision for generated data | `100` |
 | `BERTINI_TRACKING_TOLERANCE` | Bertini tracker tolerance | `1e-8` |
 | `BERTINI_INFINITE_TOLERANCE` | Bertini infinite endpoint tolerance | `1e8` |
 | `BERTINI_DEFAULT_PRECISION` | Bertini default multiprecision digits | not passed |
 | `BERTINI_MAX_PRECISION` | AMPTracker maximum precision digits | not passed |
+| `BERTINI_MAX_PRECISION_DECREASES` | Allowed precision decreases during tracking | not passed |
 | `BERTINI_MAX_NUM_STEPS` | Maximum path-tracking steps | not passed |
 | `BERTINI_INITIAL_STEP_SIZE` | Initial path step size, for example `1/100` | not passed |
+| `BERTINI_MAX_STEP_SIZE` | Maximum step in the normalized path parameter | not passed |
+| `BERTINI_PATH_POWER` | Power for the normalized path schedule | `1` |
 | `BERTINI_PREDICTOR` | Predictor, for example `RKCashKarp45` | not passed |
 | `BERTINI_RESULT_SYT_DIR` | Directory for final SYT CSVs | `workspace/results` |
 | `BERTINI_TIMEOUT` | Backend timeout in seconds | `900` |

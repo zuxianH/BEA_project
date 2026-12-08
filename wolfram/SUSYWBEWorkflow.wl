@@ -29,7 +29,7 @@ UseRandomMaximalMarkedPoint::usage =
   "UseRandomMaximalMarkedPoint[yd] chooses a random maximal admissible marked point with a > s.";
 
 UseRandomMinimalMarkedPoint::usage =
-  "UseRandomMinimalMarkedPoint[yd] chooses a random minimal admissible marked point with a > s.";
+  "UseRandomMinimalMarkedPoint[yd, excluded: {}, minimumBoxes: 18] chooses a random minimal admissible marked point with a > s, replacing excluded choices for sufficiently large diagrams.";
 
 SetMarkedPointSelector::usage =
   "SetMarkedPointSelector[selector] configures which marked-point rule GenerateSUSYWsystem uses.";
@@ -262,10 +262,24 @@ UseRandomMaximalMarkedPoint[yd_List] := RandomSample[
   1
 ][[1]];
 
-UseRandomMinimalMarkedPoint[yd_List] := RandomSample[
-  MinimalBy[Select[Endpoints[yd], #[[1]] > #[[2]] &], Total],
-  1
-][[1]];
+UseRandomMinimalMarkedPoint::excluded =
+  "Every minimal admissible marked point for Young diagram `1` is excluded.";
+
+UseRandomMinimalMarkedPoint[yd_List, excluded_List : {}, minimumBoxes_Integer : 18] := Module[
+  {candidates, selected, alternatives},
+  candidates = MinimalBy[Select[Endpoints[yd], #[[1]] > #[[2]] &], Total];
+  (* Draw before applying exclusions so later stages retain the original RNG sequence. *)
+  selected = RandomSample[candidates, 1][[1]];
+  If[Total[yd] < minimumBoxes || ! MemberQ[excluded, selected], Return[selected]];
+  alternatives = Select[candidates, ! MemberQ[excluded, #] &];
+  If[alternatives === {},
+    Message[UseRandomMinimalMarkedPoint::excluded, yd];
+    Throw[$Failed, "BadBertiniOutput"]
+  ];
+  SUSYWBEStagePrint["Excluded marked point ", ToString[selected, InputForm],
+    "; using ", ToString[First[alternatives], InputForm]];
+  First[alternatives]
+];
 
 
 SetMarkedPointSelector[selector_ : UseDiagonalMarkedPoint] := Module[{},
@@ -445,7 +459,13 @@ BuildSYTRunEnvironment[OptionsPattern[]] := Module[
   runID = NormalizeRunID[OptionValue[RunID]];
   workDir = Replace[
     OptionValue[WorkDir],
-    Automatic :> FileNameJoin[{SUSYWBEProjectDirectory[], "workspace", "runs", runID}]
+    Automatic :> FileNameJoin[{
+      Replace[Environment["BERTINI_WORK_ROOT"], {
+        path_String /; StringTrim[path] =!= "" :> ExpandFileName[path],
+        _ :> FileNameJoin[{SUSYWBEProjectDirectory[], "workspace", "runs"}]
+      }],
+      runID
+    }]
   ];
   savedDataDir = Replace[
     OptionValue[SavedDataDir],
@@ -749,10 +769,25 @@ ReadDiagnosticTail[path_, maxCharacters_: 1200] := Module[{text},
 ];
 
 
+(* A tagged backend failure discards the returned history, but completed-stage
+   timings survive. Count only finished solver stages, excluding sequence setup. *)
+ClearAll[CompletedSYTStageCount];
+CompletedSYTStageCount[result_Association] := Module[{history, timings},
+  history = Lookup[result, "SolutionHistory", {}];
+  timings = Lookup[result, "WorkflowStageTimings", {}];
+  Max[
+    If[ListQ[history], Length[history], 0],
+    If[ListQ[timings], Count[timings,
+      stage_Association /; MemberQ[{"Start", "Interim"}, Lookup[stage, "Stage", None]] &&
+        NumericQ[Lookup[stage, "TotalStageSeconds", None]]
+    ], 0]
+  ]
+];
+
 ClearAll[BuildRunFailureDiagnostic];
 BuildRunFailureDiagnostic[result_Association] := Module[
   {
-    runEnvironment, solutionHistory, expectedStageCount, completedStageCount,
+    runEnvironment, expectedStageCount, completedStageCount,
     failureReason, stderrTail, stdoutTail
   },
   If[TrueQ[Lookup[result, "SucceededQ", False]],
@@ -760,12 +795,11 @@ BuildRunFailureDiagnostic[result_Association] := Module[
   ];
 
   runEnvironment = Lookup[result, "RunEnvironment", <||>];
-  solutionHistory = Lookup[result, "SolutionHistory", {}];
   expectedStageCount = Quiet@Check[
     Length[SYTlist[Lookup[result, "Tableau", {}]]],
     Missing["NotAvailable"]
   ];
-  completedStageCount = If[ListQ[solutionHistory], Length[solutionHistory], 0];
+  completedStageCount = CompletedSYTStageCount[result];
   failureReason = ToString[Lookup[result, "FailureReason", "Unknown"], InputForm];
   stderrTail = ReadDiagnosticTail[Lookup[runEnvironment, "StderrFile", ""]];
   stdoutTail = ReadDiagnosticTail[Lookup[runEnvironment, "StdoutFile", ""]];
@@ -957,7 +991,7 @@ BuildWorkflowTimingRows[result_Association] := Module[
   workflowStageTimings = Lookup[result, "WorkflowStageTimings", {}];
   juliaStageTimings = Lookup[result, "JuliaStageTimings", {}];
   expectedStageCount = Quiet@Check[Length[SYTlist[Lookup[result, "Tableau", {}]]], Missing["NotAvailable"]];
-  completedStageCount = Length[Lookup[result, "SolutionHistory", {}]];
+  completedStageCount = CompletedSYTStageCount[result];
   solutionHistoryStageData = BuildSolutionHistoryStageData[result];
   juliaByTableau = GroupBy[
     Select[juliaStageTimings, AssociationQ],

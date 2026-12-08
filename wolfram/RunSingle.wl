@@ -8,6 +8,7 @@ Off[FrontEndObject::notavail];
 
 Get[FileNameJoin[{DirectoryName[$InputFileName], "Paths.wl"}]];
 Get[FileNameJoin[{$SUSYWBEProjectRoot, "wolfram", "SUSYWBEWorkflow.wl"}]];
+Get[FileNameJoin[{$SUSYWBEProjectRoot, "wolfram", "BertiniRunControls.wl"}]];
 
 
 ClearAll[
@@ -15,6 +16,7 @@ ClearAll[
   BertiniEnvNumber,
   BertiniEnvTrueQ,
   BertiniEnvIntegerOrAutomatic,
+  BertiniEnvMarkedPoints,
   BertiniPythonExecutable,
   BertiniContinuationScript,
   BertiniNumberString,
@@ -55,6 +57,20 @@ BertiniEnvIntegerOrAutomatic[name_String] := Module[{value = Environment[name], 
   If[IntegerQ[parsed], parsed, Automatic]
 ];
 
+BertiniEnvMarkedPoints[name_String] := Module[{held, points},
+  held = Quiet@Check[ToExpression[BertiniEnvString[name, "{}"], InputForm, HoldComplete], $Failed];
+  If[! MatchQ[held, HoldComplete[{{_Integer, _Integer}...}]],
+    Print["Invalid ", name, ": expected a list of nonnegative integer pairs."];
+    Exit[2]
+  ];
+  points = ReleaseHold[held];
+  If[! AllTrue[Flatten[points], # >= 0 &],
+    Print["Invalid ", name, ": marked-point indices must be nonnegative."];
+    Exit[2]
+  ];
+  points
+];
+
 BertiniPythonExecutable[] := Module[
   {projectDirectory, localPython},
   projectDirectory = SUSYWBEProjectDirectory[];
@@ -62,10 +78,10 @@ BertiniPythonExecutable[] := Module[
   If[FileExistsQ[localPython], localPython, "python3"]
 ];
 
-BertiniContinuationScript[] := FileNameJoin[{
-  SUSYWBEProjectDirectory[],
-  "scripts", "continue_lambda0_to_zero.py"
-}];
+BertiniContinuationScript[] := BertiniEnvString[
+  "BERTINI_CONTINUATION_SCRIPT",
+  FileNameJoin[{SUSYWBEProjectDirectory[], "scripts", "continue_lambda0_to_zero.py"}]
+];
 
 BertiniNumberString[value_] := StringReplace[
   ToString[N[value, 20], InputForm],
@@ -79,6 +95,7 @@ If[! ValueQ[$BertiniTrackingTolerance], $BertiniTrackingTolerance = BertiniEnvNu
 If[! ValueQ[$BertiniInfiniteTolerance], $BertiniInfiniteTolerance = BertiniEnvNumber["BERTINI_INFINITE_TOLERANCE", 1.*^8]];
 If[! ValueQ[$BertiniDefaultPrecision], $BertiniDefaultPrecision = BertiniEnvIntegerOrAutomatic["BERTINI_DEFAULT_PRECISION"]];
 If[! ValueQ[$BertiniMaxPrecision], $BertiniMaxPrecision = BertiniEnvIntegerOrAutomatic["BERTINI_MAX_PRECISION"]];
+If[! ValueQ[$BertiniMaxPrecisionDecreases], $BertiniMaxPrecisionDecreases = BertiniEnvIntegerOrAutomatic["BERTINI_MAX_PRECISION_DECREASES"]];
 If[! ValueQ[$BertiniMaxNumSteps], $BertiniMaxNumSteps = BertiniEnvIntegerOrAutomatic["BERTINI_MAX_NUM_STEPS"]];
 If[! ValueQ[$BertiniInitialStepSize], $BertiniInitialStepSize = BertiniEnvString["BERTINI_INITIAL_STEP_SIZE", Automatic]];
 If[! ValueQ[$BertiniMaxStepSize], $BertiniMaxStepSize = BertiniEnvString["BERTINI_MAX_STEP_SIZE", Automatic]];
@@ -92,6 +109,10 @@ BertiniOptionalCommandArguments[] := Join[
   ],
   If[IntegerQ[$BertiniMaxPrecision],
     {"--max-precision", ToString[$BertiniMaxPrecision, InputForm]},
+    {}
+  ],
+  If[IntegerQ[$BertiniMaxPrecisionDecreases],
+    {"--max-precision-decreases", ToString[$BertiniMaxPrecisionDecreases, InputForm]},
     {}
   ],
   If[IntegerQ[$BertiniMaxNumSteps],
@@ -374,7 +395,20 @@ SaveIntermediateSubSYTResults[subResults_List, resultDirectory_String] := Module
 ];
 
 
-SetMarkedPointSelector[UseDiagonalMarkedPoint];
+$BertiniExcludedMarkedPoints = BertiniEnvMarkedPoints["BERTINI_EXCLUDED_MARKED_POINTS"];
+$BertiniMarkedPointExclusionMinBoxes = BertiniEnvNumber["BERTINI_MARKED_POINT_EXCLUSION_MIN_BOXES", 18];
+If[! IntegerQ[$BertiniMarkedPointExclusionMinBoxes] || $BertiniMarkedPointExclusionMinBoxes < 1,
+  Print["Invalid BERTINI_MARKED_POINT_EXCLUSION_MIN_BOXES: expected a positive integer."];
+  Exit[2]
+];
+If[ValueQ[$BertiniMarkedPointSelectorOverride],
+  SetMarkedPointSelector[$BertiniMarkedPointSelectorOverride],
+If[$BertiniExcludedMarkedPoints === {},
+  SetMarkedPointSelector[UseDiagonalMarkedPoint],
+  SetMarkedPointSelector[Function[yd,
+    UseRandomMinimalMarkedPoint[yd, $BertiniExcludedMarkedPoints, $BertiniMarkedPointExclusionMinBoxes]
+  ]]
+]];
 SetSingleSYTRunConfiguration[
   InitialLambda -> BertiniEnvNumber["BERTINI_INITIAL_LAMBDA", 70],
   TargetLambda -> BertiniEnvNumber["BERTINI_TARGET_LAMBDA", 0],
@@ -456,6 +490,13 @@ syt = If[
 ];
 Print["Running SYT with Bertini: ", ToString[syt, InputForm]];
 
+$BertiniStageTimeout = BertiniEffectiveStageTimeout[
+  BertiniEnvNumber["BERTINI_TIMEOUT", 900],
+  FileNameJoin[{SUSYWBEProjectDirectory[], "workspace", "state", "run_single_overrides"}],
+  BertiniEnvString["SLURM_ARRAY_JOB_ID", BertiniEnvString["SLURM_JOB_ID", ""]]
+];
+Print["Bertini stage timeout: ", $BertiniStageTimeout, " seconds."];
+
 result = RunSingleSYT[
   syt,
   MuteProgress -> True,
@@ -464,7 +505,7 @@ result = RunSingleSYT[
   SaveWorkflowTimingCSV -> saveWorkflowTimingCSV,
   CleanupWorkDir -> BertiniEnvTrueQ["BERTINI_CLEANUP_RUNS"],
   WorkDir -> BertiniEnvString["BERTINI_WORK_DIR", Automatic],
-  JuliaTimeout -> BertiniEnvNumber["BERTINI_TIMEOUT", 900],
+  JuliaTimeout -> $BertiniStageTimeout,
   ResultSYTDirectory -> subSYTResultDirectory
 ];
 
@@ -474,7 +515,8 @@ If[! TrueQ[Lookup[result, "SucceededQ", False]],
 ];
 
 subSYTResult = If[
-  TrueQ[Lookup[result, "SucceededQ", False]],
+  TrueQ[Lookup[result, "SucceededQ", False]] &&
+    (saveAllSubSYT || ! BertiniEnvTrueQ["BERTINI_SKIP_SUBSYT_ROOTS"]),
   BuildSubSYTResult[result],
   {}
 ];

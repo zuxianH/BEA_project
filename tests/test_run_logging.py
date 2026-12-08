@@ -216,9 +216,12 @@ raise SystemExit(code)
         self.assertIn('Submitted: 2', result.stdout)
 
     def test_merge_failure_does_not_change_worker_status(self):
-        stage = self.root / 'workspace/runs/batch-results/{4,2,1}'
-        stage.mkdir(parents=True)
-        (stage / 'broken.csv').write_text('Incomplete,header\n1,2\n')
+        # A malformed worker snapshot can be skipped. An invalid existing
+        # aggregate blocks the merge and must retain the successful snapshot.
+        aggregate = Path(self.env['BERTINI_RESULT_SYT_DIR']) / 'all_SYT_{4,2,1}.csv'
+        aggregate.parent.mkdir()
+        invalid = 'Incomplete,header\n1,2\n'
+        aggregate.write_text(invalid)
         self.start(TABLEAUX[:1])
         state = self.finish()
         self.assertEqual(state.code, 1)
@@ -226,6 +229,9 @@ raise SystemExit(code)
         self.assertEqual(state.counts['failed'], 0)
         self.assertTrue(state.issues)
         self.assertIn('merge failed', state.issues[0])
+        self.assertEqual(aggregate.read_text(), invalid)
+        stage = self.root / 'workspace/runs/batch-results/{4,2,1}'
+        self.assertEqual(len(list(stage.glob('*.csv'))), 1)
 
 
 class LiveUITests(unittest.TestCase):

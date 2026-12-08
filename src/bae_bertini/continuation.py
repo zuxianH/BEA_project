@@ -9,6 +9,7 @@ import sys
 import time
 import tempfile
 from fractions import Fraction
+from functools import partial
 from pathlib import Path
 
 import bertini
@@ -130,11 +131,21 @@ def parse_expression(expression, namespace):
     return build(ast.parse(expression, mode="eval"))
 
 
-def parameter_path(start_value, target_value, path_variable):
-    """Return p(t) with p(1)=start_value and p(0)=target_value."""
+def parameter_path(start_value, target_value, path_variable, power=1):
+    """Return p(t) from start at t=1 to target at t=0."""
+    if type(power) is not int or power < 1:
+        raise ValueError("Path power must be a positive integer")
     start = rational(start_value)
     target = rational(target_value)
-    return target + (start - target) * path_variable
+    if power == 1:
+        return target + (start - target) * path_variable
+
+    # Keep the same real lambda interval and concentrate steps near the end
+    # closest to zero. Reverse tracking uses the reflected parameterization.
+    start_number, target_number = Fraction(start_value), Fraction(target_value)
+    if (abs(start_number), start_number) < (abs(target_number), target_number):
+        return start + (target - start) * (rational(1) - path_variable) ** power
+    return target + (start - target) * path_variable ** power
 
 
 def validate_rows(input_path, rows, lambda_column):
@@ -155,7 +166,7 @@ def validate_rows(input_path, rows, lambda_column):
         )
 
 
-def load_problem(input_path, lambda_column, parameter_symbol, target_value, path_symbol):
+def load_problem(input_path, lambda_column, parameter_symbol, target_value, path_symbol, path_power=1):
     with input_path.open(newline="") as csv_file:
         rows = list(csv.DictReader(csv_file))
 
@@ -172,7 +183,7 @@ def load_problem(input_path, lambda_column, parameter_symbol, target_value, path
 
     variables = {name: bertini.Variable(name) for name in variable_names}
     path_variable = bertini.Variable(path_symbol)
-    moving_parameter = parameter_path(lambda_start, target_value, path_variable)
+    moving_parameter = parameter_path(lambda_start, target_value, path_variable, path_power)
 
     namespace = dict(variables)
     namespace[parameter_symbol] = moving_parameter
@@ -209,14 +220,20 @@ def continue_parameter(
     max_step_size=None,
     max_newton_iterations=None,
     predictor=None,
+    max_precision_decreases=None,
 ):
     tracker = bertini.tracking.AMPTracker(system)
     tracker.tracking_tolerance(tracking_tolerance)
     tracker.infinite_truncation_tolerance(infinite_tolerance)
 
-    if max_precision is not None:
+    if max_precision is not None or max_precision_decreases is not None:
         amp_config = bertini.tracking.config.amp_config_from(system)
-        amp_config.maximum_precision = max_precision
+        if max_precision is not None:
+            amp_config.maximum_precision = max_precision
+        if max_precision_decreases is not None:
+            if max_precision_decreases < 0:
+                raise ValueError("Maximum precision decreases must be nonnegative")
+            amp_config.max_num_precision_decreases = max_precision_decreases
         tracker.precision_setup(amp_config)
 
     if any(value is not None for value in (max_num_steps, initial_step_size, max_step_size)):
@@ -329,13 +346,14 @@ def write_timing_file(output_path, timings):
             writer.writerow({"stage": stage, "seconds": f"{seconds:.12g}"})
 
 
-def run_one(input_path, args):
+def run_one(input_path, args, continuation_backend=None):
     output_dir = args.output_dir or input_path.parent
     output_path = args.output or default_output_path(
         input_path, output_dir, args.lambda_column, args.target
     )
 
     timings = {}
+    path_power = getattr(args, "path_power", 1)
 
     load_start = time.perf_counter()
     rows, variable_names, lambda_start, system, start_point = load_problem(
@@ -344,6 +362,7 @@ def run_one(input_path, args):
         parameter_symbol=args.parameter_symbol,
         target_value=args.target,
         path_symbol=args.path_symbol,
+        path_power=path_power,
     )
     timings["load_problem_seconds"] = time.perf_counter() - load_start
 
@@ -352,7 +371,8 @@ def run_one(input_path, args):
     timings["start_residual_seconds"] = time.perf_counter() - eval_start
 
     continuation_start = time.perf_counter()
-    status, endpoint, residual = continue_parameter(
+    track = continue_parameter if continuation_backend is None else partial(continuation_backend, input_path, args)
+    status, endpoint, residual = track(
         system=system,
         start_point=start_point,
         tracking_tolerance=args.tracking_tolerance,
@@ -363,6 +383,7 @@ def run_one(input_path, args):
         max_step_size=args.max_step_size,
         max_newton_iterations=args.max_newton_iterations,
         predictor=args.predictor,
+        max_precision_decreases=getattr(args, "max_precision_decreases", None),
     )
     timings["continuation_seconds"] = time.perf_counter() - continuation_start
 
@@ -396,6 +417,7 @@ def run_one(input_path, args):
 
     print(f"Input: {input_path}")
     print(f"{args.lambda_column}: {lambda_start} -> {args.target}")
+    print(f"path power: {path_power}")
     print(f"parameter symbol in expressions: {args.parameter_symbol}")
     print(f"status: {status}")
     print("start residual:")
@@ -409,7 +431,7 @@ def run_one(input_path, args):
     return output_path
 
 
-def main():
+def main(continuation_backend=None):
     parser = argparse.ArgumentParser(
         description=(
             "Continue solution points stored in CSV files from one parameter value "
@@ -439,6 +461,13 @@ def main():
         default="t",
         help="Internal Bertini path variable name.",
     )
+    parser.add_argument(
+        "--path-power",
+        type=int,
+        default=os.environ.get("BERTINI_PATH_POWER", "").strip() or "1",
+        help="Concentrate steps near the lambda endpoint closest to zero. "
+             "Defaults to BERTINI_PATH_POWER or 1 for a linear parameter path.",
+    )
     parser.add_argument("--tracking-tolerance", type=float, default=1e-8)
     parser.add_argument("--infinite-tolerance", type=float, default=1e8)
     parser.add_argument(
@@ -450,6 +479,11 @@ def main():
         "--max-precision",
         type=int,
         help="Maximum adaptive precision digits for AMPTracker.",
+    )
+    parser.add_argument(
+        "--max-precision-decreases",
+        type=int,
+        help="Maximum adaptive precision decreases; 0 retains starting precision while allowing increases.",
     )
     parser.add_argument(
         "--max-num-steps",
@@ -486,6 +520,13 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.path_power < 1:
+        parser.error("--path-power must be positive")
+    if args.path_power != 1 and continuation_backend is not None:
+        parser.error("--path-power requires the standard continuation backend")
+    if args.max_precision_decreases is not None and args.max_precision_decreases < 0:
+        parser.error("--max-precision-decreases must be nonnegative")
+
     if args.output and len(args.inputs) != 1:
         parser.error("--output can only be used with exactly one input CSV")
 
@@ -495,7 +536,7 @@ def main():
     for index, input_path in enumerate(args.inputs):
         if index:
             print()
-        run_one(input_path, args)
+        run_one(input_path, args, continuation_backend=continuation_backend)
 
 
 if __name__ == "__main__":

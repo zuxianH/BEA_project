@@ -5,6 +5,7 @@ __pycache__/
 .matplotlib/
 .agents/
 .codex/
+/core
 
 # Generated working data and distributable archives
 /workspace/
@@ -17,3 +18,6 @@ __pycache__/
 /docs/report/*.log
 /docs/report/*.out
 /docs/report/*.toc
+
+# Local cluster jobs and their output
+/Dardel/

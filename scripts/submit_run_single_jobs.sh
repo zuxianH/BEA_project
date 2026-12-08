@@ -22,10 +22,10 @@ if [[ ! -x "$PYTHON_EXECUTABLE" ]]; then
   PYTHON_EXECUTABLE="${PYTHON_EXECUTABLE_OVERRIDE:-python3}"
 fi
 
-BERTINI_INITIAL_LAMBDA="${BERTINI_INITIAL_LAMBDA:-500}"
+BERTINI_INITIAL_LAMBDA="${BERTINI_INITIAL_LAMBDA:-700}"
 BERTINI_TARGET_LAMBDA="${BERTINI_TARGET_LAMBDA:-0}"
-BERTINI_WORKING_PRECISION="${BERTINI_WORKING_PRECISION:-100}"
-BERTINI_DEFAULT_PRECISION="${BERTINI_DEFAULT_PRECISION:-100}"
+BERTINI_WORKING_PRECISION="${BERTINI_WORKING_PRECISION:-200}"
+BERTINI_DEFAULT_PRECISION="${BERTINI_DEFAULT_PRECISION:-200}"
 BERTINI_TRACKING_TOLERANCE="${BERTINI_TRACKING_TOLERANCE:-1e-12}"
 BERTINI_INFINITE_TOLERANCE="${BERTINI_INFINITE_TOLERANCE:-1e30}"
 BERTINI_MAX_PRECISION="${BERTINI_MAX_PRECISION:-1200}"
@@ -48,6 +48,7 @@ export BERTINI_MAX_NUM_STEPS BERTINI_MAX_STEP_SIZE
 export BERTINI_MAX_NEWTON_ITERATIONS BERTINI_PREDICTOR BERTINI_RESULT_SYT_DIR
 
 LIST_FILE=""
+OUTPUT_FILE=""
 YD=""
 MAX_JOBS=1
 LOG_DIR="$LOGS_DIR/RunSingle"
@@ -55,6 +56,7 @@ LOG_DIR_SET=0
 LOGS_ENABLED=1
 DRY_RUN=0
 SKIP_EXISTING=1
+RETRY_FAILED=0
 CLEANUP_RUNS=0
 PART_INDEX=""
 PART_COUNT=9
@@ -76,6 +78,8 @@ Options:
                        Creates/updates data/tableaux/{2,2,1}.txt if --list is absent.
   --list FILE          Text file with one SYT per line. If --yd is absent,
                        the Young diagram is inferred from the first SYT entry.
+  --output FILE        Aggregate CSV path (relative paths use the project root).
+                       Default: <result directory>/all_SYT_<young-diagram>.csv.
   --part N             Run only partition N. Equivalent to --yd '{...}_N'.
   -n, --parts N        Number of partitions. Default: 9.
   -j, --jobs N         Maximum simultaneous RunSingle.wl jobs. Default: 1.
@@ -85,6 +89,7 @@ Options:
                        Job output is redirected to /dev/null.
   --rerun-existing     Submit jobs even when the result directory contains a
                        successful row or failed row for the SYT.
+  --retry-failed       Retry failed SYTs while continuing to skip successful SYTs.
   --cleanup-runs       Delete each successful workspace/runs/syt-* work directory after
                        its temporary batch result CSV has been saved.
   --dry-run            Print commands without submitting jobs.
@@ -92,18 +97,20 @@ Options:
 
 Environment:
   WOLFRAM_KERNEL       Wolfram executable to use. Default: WolframKernel.
-  BERTINI_INITIAL_LAMBDA       Default: 500.
+  BERTINI_INITIAL_LAMBDA       Default: 700.
   BERTINI_TARGET_LAMBDA        Default: 0.
-  BERTINI_WORKING_PRECISION    Default: 100.
-  BERTINI_DEFAULT_PRECISION    Default: 100.
+  BERTINI_WORKING_PRECISION    Default: 200.
+  BERTINI_DEFAULT_PRECISION    Default: 200.
   BERTINI_TRACKING_TOLERANCE   Default: 1e-12.
   BERTINI_INFINITE_TOLERANCE   Default: 1e30.
   BERTINI_MAX_PRECISION        Default: 1200.
   BERTINI_MAX_NUM_STEPS        Default: 500000.
   BERTINI_MAX_STEP_SIZE        Default: 1/200.
+  BERTINI_PATH_POWER           Default: 1 (linear parameter path).
   BERTINI_MAX_NEWTON_ITERATIONS Default: 4.
   BERTINI_PREDICTOR            Default: RKCashKarp45.
   BERTINI_RESULT_SYT_DIR       Default: <project directory>/workspace/results.
+  BERTINI_BATCH_STAGE_DIR      Optional private directory for worker snapshots.
   SYT_LOCK_STALE_SECONDS       Age for reclaiming remote locks. Default: 21600.
   RESULT_MERGE_EVERY          Merge after this many completion waits. Default: 100.
   RESULT_MERGE_INTERVAL       Merge after this many seconds at a completion. Default: 60.
@@ -524,6 +531,11 @@ while (($#)); do
       LIST_FILE="$2"
       shift 2
       ;;
+    --output)
+      [[ $# -ge 2 && -n "$2" ]] || die "--output needs an argument"
+      OUTPUT_FILE="$2"
+      shift 2
+      ;;
     --part)
       [[ $# -ge 2 ]] || die "--part needs an argument"
       PART_INDEX="$2"
@@ -552,6 +564,10 @@ while (($#)); do
       ;;
     --rerun-existing)
       SKIP_EXISTING=0
+      shift
+      ;;
+    --retry-failed)
+      RETRY_FAILED=1
       shift
       ;;
     --cleanup-runs)
@@ -613,8 +629,17 @@ fi
 
 yd_key="$(input_form_key "$YD")"
 AGGREGATE_RESULT_FILE="$(aggregate_result_file_for_yd "$YD")"
+if [[ -n "$OUTPUT_FILE" ]]; then
+  AGGREGATE_RESULT_FILE="$OUTPUT_FILE"
+  if [[ "$AGGREGATE_RESULT_FILE" != /* ]]; then
+    AGGREGATE_RESULT_FILE="$ROOT_DIR/$AGGREGATE_RESULT_FILE"
+  fi
+fi
 FAIL_RESULT_FILE="$(fail_result_file_for_yd "$YD")"
-JOB_RESULT_DIR="$RUNS_DIR/batch-results/$yd_key"
+JOB_RESULT_DIR="${BERTINI_BATCH_STAGE_DIR:-$RUNS_DIR/batch-results/$yd_key}"
+if [[ "$JOB_RESULT_DIR" != /* ]]; then
+  JOB_RESULT_DIR="$ROOT_DIR/$JOB_RESULT_DIR"
+fi
 
 if [[ -n "$PART_INDEX" && "$LOG_DIR_SET" -eq 0 ]]; then
   LOG_DIR="$LOGS_DIR/RunSingle/${yd_key}_part_${PART_INDEX}_of_${PART_COUNT}"
@@ -675,6 +700,7 @@ printf 'Bertini tracker: tolerance %s, infinity tolerance %s, max precision %s, 
   "$BERTINI_MAX_NEWTON_ITERATIONS" "$BERTINI_PREDICTOR"
 printf 'Already solved SYTs: %d\n' "${#completed_tableaux[@]}"
 printf 'Already failed SYTs: %d\n' "${#failed_tableaux[@]}"
+printf 'Retry previously failed SYTs: %s\n' "$RETRY_FAILED"
 if ((LOGS_ENABLED)); then
   printf 'Logs: %s\n' "$LOG_DIR"
 else
@@ -715,7 +741,7 @@ while IFS= read -r syt || [[ -n "$syt" ]]; do
     continue
   fi
 
-  if ((SKIP_EXISTING)) && [[ -n "${failed_tableaux[$syt_key]+x}" ]]; then
+  if ((SKIP_EXISTING && !RETRY_FAILED)) && [[ -n "${failed_tableaux[$syt_key]+x}" ]]; then
     printf 'Skipping existing failed SYT in %s: %s\n' "$FAIL_RESULT_FILE" "$syt"
     skipped=$((skipped + 1))
     skipped_failed=$((skipped_failed + 1))

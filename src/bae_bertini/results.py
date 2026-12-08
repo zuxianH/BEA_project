@@ -7,6 +7,7 @@ import csv
 import fcntl
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 
@@ -70,20 +71,39 @@ def merge_results(staging_dir, target_yd, aggregate_file, fail_file, lock_timeou
         paths = [(aggregate_file, False)] if aggregate_file.exists() else []
         paths += [(p, True) for p in staged]
         for path, is_staged in paths:
-            with path.open(newline="", encoding="utf-8") as handle:
-                identity = os.fstat(handle.fileno())
-                reader = csv.DictReader(handle, strict=True)
-                if not set(FIELDS).issubset(reader.fieldnames or []):
-                    raise ValueError(f"Incomplete result CSV header: {path}")
-                for row in reader:
-                    if any(row.get(name) is None for name in FIELDS) or None in row:
-                        raise ValueError(f"Incomplete result row: {path}")
-                    tableau = key(row["Tableau"])
-                    if key(row["YoungDiagram"]) != target_yd or not tableau:
-                        raise ValueError(f"Unexpected tableau/Young diagram in {path}")
-                    rows_by_tableau[tableau] = row
-                    if is_staged:
-                        consumed[path] = (identity.st_dev, identity.st_ino)
+            # Validate the entire snapshot before accepting any of its rows.
+            # Interrupted writes (e.g. a full filesystem) must not block all
+            # other workers, and must remain available for inspection/retry.
+            try:
+                with path.open(newline="", encoding="utf-8") as handle:
+                    identity = os.fstat(handle.fileno())
+                    reader = csv.DictReader(handle, strict=True)
+                    if not set(FIELDS).issubset(reader.fieldnames or []):
+                        raise ValueError(f"Incomplete result CSV header: {path}")
+                    snapshot = {}
+                    for row in reader:
+                        if any(row.get(name) is None for name in FIELDS) or None in row:
+                            raise ValueError(f"Incomplete result row: {path}")
+                        tableau = key(row["Tableau"])
+                        young_diagram = key(row["YoungDiagram"])
+                        # An explicit aggregate path may be shared by several shapes.
+                        # Only new snapshots must match this batch's target shape.
+                        if not tableau or not young_diagram or (is_staged and young_diagram != target_yd):
+                            raise ValueError(f"Unexpected tableau/Young diagram in {path}")
+                        snapshot[tableau] = row
+                    if is_staged and not snapshot:
+                        raise ValueError(f"Empty result snapshot: {path}")
+            except (ValueError, csv.Error) as exc:
+                if not is_staged:
+                    raise
+                print(f"Warning: retaining invalid snapshot {path}: {exc}", file=sys.stderr)
+                continue
+            rows_by_tableau.update(snapshot)
+            if is_staged:
+                consumed[path] = (identity.st_dev, identity.st_ino)
+
+        if staged and not consumed:
+            return False
 
         ordered_keys = sorted(rows_by_tableau)
         write_table(aggregate_file, FIELDS, (rows_by_tableau[k] for k in ordered_keys))
@@ -91,6 +111,8 @@ def merge_results(staging_dir, target_yd, aggregate_file, fail_file, lock_timeou
         def failures():
             for tableau in ordered_keys:
                 row = rows_by_tableau[tableau]
+                if key(row["YoungDiagram"]) != target_yd:
+                    continue
                 if row["SucceededQ"].strip().lower() in {"true", "1", "yes"}:
                     continue
                 yield dict(row, Diagnostic=row.get("Diagnostic", "") or diagnostics.get(tableau, ""),

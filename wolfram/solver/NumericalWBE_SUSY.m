@@ -600,17 +600,56 @@ IterateUptdInterim[SYT_] := Block[{},
 (*IterateUptdInterimJulia*)
 
 
-MyFindRoot := Block[{},
-  
-  MYminsolrep = Quiet@FindRoot[
-    InterpEqnsUptd[\[CapitalLambda]0],
-    sol[\[CapitalLambda]0] /. Rule[b_, val_] :> {b,val},
-    WorkingPrecision   -> prec,
-    PrecisionGoal      -> prec,
-    AccuracyGoal       -> prec,
-    MaxIterations      -> \[Infinity]
+MyFindRoot::timeout = "Initial coefficient refinement exceeded its `1`-second limit.";
+MyFindRoot::failed = "Initial coefficient refinement did not return finite coefficients with a scaled residual <= `1` after at most `2` iterations.";
+
+MyFindRoot := Module[
+  {guardDigits, workingDigits, iterations, timeout, equations, startRules,
+   starts, candidate, values, terms, residuals, scales, scaledResidual},
+  MYminsolrep = $Failed;
+  guardDigits = If[IntegerQ[$BertiniStartRefinementGuardDigits] && $BertiniStartRefinementGuardDigits >= 0,
+    $BertiniStartRefinementGuardDigits, 40];
+  workingDigits = prec + guardDigits;
+  iterations = If[IntegerQ[$BertiniStartRefinementMaxIterations] && $BertiniStartRefinementMaxIterations > 0,
+    $BertiniStartRefinementMaxIterations, 200];
+  timeout = If[NumberQ[$BertiniStartRefinementTimeout] && TrueQ[$BertiniStartRefinementTimeout > 0],
+    $BertiniStartRefinementTimeout, 120];
+  equations = InterpEqnsUptd[\[CapitalLambda]0];
+  startRules = sol[\[CapitalLambda]0];
+  If[! MatchQ[startRules, {(_Rule) ..}] || ! VectorQ[N[Last /@ startRules, workingDigits], NumberQ],
+    Message[MyFindRoot::failed, 10^-prec, iterations];
+    Throw[Nothing, "BadBertiniOutput"]
   ];
-  (* This refinement only returns MYminsolrep; no evaluation history is used. *)
+  (* Padding the same seed supplies guard digits for Newton arithmetic;
+     the requested solution accuracy and precision remain prec. *)
+  starts = startRules /. Rule[b_, val_] :> {b, SetPrecision[val, workingDigits]};
+  candidate = TimeConstrained[
+    Quiet@FindRoot[
+      Evaluate[equations], Evaluate[starts],
+      WorkingPrecision -> workingDigits,
+      PrecisionGoal -> prec, AccuracyGoal -> prec,
+      MaxIterations -> iterations
+    ],
+    timeout, $Aborted
+  ];
+  If[candidate === $Aborted,
+    Message[MyFindRoot::timeout, timeout];
+    Throw[Nothing, "BadBertiniOutput"]
+  ];
+  values = If[MatchQ[candidate, {(_Rule) ..}], (First /@ startRules) /. candidate, {}];
+  If[values === {} || ! VectorQ[values, NumberQ],
+    Message[MyFindRoot::failed, 10^-prec, iterations];
+    Throw[Nothing, "BadBertiniOutput"]
+  ];
+  terms = If[Head[#] === Plus, List @@ #, {#}] & /@ (Expand /@ equations);
+  residuals = Abs[N[equations /. candidate, workingDigits]];
+  scales = (1 + Total[Abs[N[# /. candidate, workingDigits]]]) & /@ terms;
+  scaledResidual = Max[residuals/scales];
+  If[! NumberQ[scaledResidual] || ! TrueQ[scaledResidual <= 10^-prec],
+    Message[MyFindRoot::failed, 10^-prec, iterations];
+    Throw[Nothing, "BadBertiniOutput"]
+  ];
+  MYminsolrep = candidate;
 ];
 
 

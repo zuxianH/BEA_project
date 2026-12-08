@@ -49,6 +49,17 @@ class NumericalTests(unittest.TestCase):
             self.assertEqual(continuation.parse_expression('-(+x)**3 / 2', {'x': Fraction(3)}),
                              Fraction(-27, 2))
 
+    def test_cubic_path_concentrates_steps_near_zero_in_both_directions(self):
+        with patch.object(continuation, "rational", side_effect=Fraction):
+            path = continuation.parameter_path
+            self.assertEqual(path("6000", "0", Fraction(1, 200), 3), Fraction(3, 4000))
+            self.assertEqual(path("0", "6000", Fraction(199, 200), 3), Fraction(3, 4000))
+            self.assertEqual(path("6000", "0", Fraction(1), 3), 6000)
+            self.assertEqual(path("6000", "0", Fraction(0), 3), 0)
+            self.assertEqual(path("6000", "0", Fraction(1, 200)), 30)
+            with self.assertRaises(ValueError):
+                path("6000", "0", Fraction(1), 0)
+
     def test_real_export_preserves_digits_and_checks_imaginary_part(self):
         decimal = "1.234567890123456789012345678901234567890123456789"
         self.assertEqual(continuation.bertini_complex_real_text(ComplexText(decimal, "1e-40")), decimal)
@@ -156,10 +167,36 @@ class MergeTests(unittest.TestCase):
         before = self.aggregate.read_bytes()
         broken = self.stage / "broken.csv"
         broken.write_text("RunID,Tableau\npartial\n")
+        self.assertFalse(self.merge())
+        self.assertEqual(self.aggregate.read_bytes(), before)
+        self.assertTrue(broken.exists())
+
+    def test_invalid_snapshots_do_not_block_valid_results(self):
+        empty = self.stage / "empty.csv"
+        empty.touch()
+        partial = self.stage / "partial.csv"
+        self.write(partial, self.row(tableau="{{1,3},{2}}"))
+        with partial.open("a") as handle:
+            handle.write("truncated,row\n")
+        valid = self.stage / "valid.csv"
+        self.write(valid, self.row())
+        self.assertTrue(self.merge())
+        with self.aggregate.open() as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual([r["Tableau"] for r in rows], [self.row()["Tableau"]])
+        self.assertTrue(empty.exists())
+        self.assertTrue(partial.exists())
+        self.assertFalse(valid.exists())
+
+    def test_invalid_aggregate_is_not_overwritten(self):
+        self.aggregate.write_text("RunID,Tableau\npartial\n")
+        before = self.aggregate.read_bytes()
+        valid = self.stage / "valid.csv"
+        self.write(valid, self.row())
         with self.assertRaises(ValueError):
             self.merge()
         self.assertEqual(self.aggregate.read_bytes(), before)
-        self.assertTrue(broken.exists())
+        self.assertTrue(valid.exists())
 
     def test_interrupted_merge_is_resumable(self):
         snapshot = self.stage / "a.csv"
